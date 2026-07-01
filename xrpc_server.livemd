@@ -1,0 +1,639 @@
+# AshAtproto — XRPC Lexicon Server
+
+```elixir
+Mix.install([
+  {:ash_atproto, path: __DIR__},
+  {:plug, "~> 1.14"},
+  {:bandit, "~> 1.5"},
+  {:req, "~> 0.5"}
+])
+```
+
+## Overview
+
+This notebook starts a live **AT Protocol XRPC server** backed by `AshAtproto.Plug`
+and makes real HTTP requests to it using `Req`.
+
+The server handles:
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /lexicons` | List all resource lexicons |
+| `GET /lexicons/:nsid` | Get one lexicon as JSON |
+| `GET /xrpc/com.atproto.repo.getRecord` | Fetch a single record by rkey |
+| `GET /xrpc/com.atproto.repo.listRecords` | Paginated record list |
+| `POST /xrpc/com.atproto.repo.createRecord` | Create a new record |
+| `POST /xrpc/com.atproto.repo.putRecord` | Upsert by rkey |
+| `POST /xrpc/com.atproto.repo.deleteRecord` | Delete by rkey |
+| `GET /xrpc/<custom-nsid>` | Custom query handler |
+
+Records use `Ash.DataLayer.Ets` so they persist across requests within the notebook session.
+
+---
+
+## 1 — Resource and Domain Definitions
+
+```elixir
+defmodule Demo.Post do
+  use Ash.Resource,
+    domain: Demo.Blog,
+    data_layer: Ash.DataLayer.Ets,
+    extensions: [AshAtproto.Resource]
+
+  atproto do
+    nsid "io.example.blog.post"
+    key_type :tid
+    description "A blog post in the Example social network"
+
+    property :title do
+      type :string
+      required true
+      max_length 300
+      description "Post title"
+    end
+
+    property :body do
+      type :string
+      required true
+      max_length 10_000
+    end
+
+    property :created_at do
+      type :string
+      format :datetime
+      required true
+      json_name "createdAt"
+    end
+
+    property :tags do
+      type :array
+      items :string
+      max_items 10
+    end
+  end
+end
+```
+
+```elixir
+defmodule Demo.Comment do
+  use Ash.Resource,
+    domain: Demo.Blog,
+    data_layer: Ash.DataLayer.Ets,
+    extensions: [AshAtproto.Resource]
+
+  atproto do
+    nsid "io.example.blog.comment"
+    key_type :tid
+    description "A comment on a blog post"
+
+    property :text do
+      type :string
+      required true
+      max_length 2000
+    end
+
+    property :post_uri do
+      type :string
+      format :at_uri
+      required true
+      json_name "postUri"
+      description "AT URI of the post being commented on"
+    end
+
+    property :created_at do
+      type :string
+      format :datetime
+      required true
+      json_name "createdAt"
+    end
+  end
+end
+```
+
+```elixir
+defmodule Demo.Blog do
+  use Ash.Domain,
+    extensions: [AshAtproto.Domain],
+    validate_config_inclusion?: false
+
+  resources do
+    resource Demo.Post
+    resource Demo.Comment
+  end
+
+  atproto do
+    service_did "did:web:blog.example.io"
+    handle "blog.example.io"
+
+    xrpc do
+      query "io.example.blog.getTimeline" do
+        description "Returns recent posts for the authenticated user"
+      end
+
+      query "io.example.blog.searchPosts" do
+        description "Full-text search over posts"
+      end
+
+      procedure "io.example.blog.importPosts" do
+        description "Bulk-import posts from an external source"
+      end
+    end
+  end
+end
+```
+
+---
+
+## 2 — Custom XRPC Handler
+
+```elixir
+defmodule Demo.Handlers.GetTimeline do
+  @behaviour AshAtproto.Plug.Handler
+
+  @impl true
+  def handle(_conn, params, _domain) do
+    limit = params |> Map.get("limit", "10") |> parse_int(10) |> min(50)
+
+    case Demo.Post |> Ash.Query.for_read(:list_records) |> Ash.Query.limit(limit) |> Ash.read() do
+      {:ok, posts} ->
+        feed =
+          Enum.map(posts, fn post ->
+            %{
+              "uri" =>
+                AshAtproto.Types.AtUri.build(
+                  "did:web:blog.example.io",
+                  "io.example.blog.post",
+                  post.rkey
+                ),
+              "post" => AshAtproto.Plug.Serializer.to_json(post)
+            }
+          end)
+
+        {:ok, %{"cursor" => nil, "feed" => feed}}
+
+      {:error, error} ->
+        {:error, {500, "InternalServerError", Exception.message(error)}}
+    end
+  end
+
+  defp parse_int(s, default) when is_binary(s) do
+    case Integer.parse(s) do
+      {n, ""} when n > 0 -> n
+      _ -> default
+    end
+  end
+
+  defp parse_int(n, _) when is_integer(n), do: n
+  defp parse_int(_, default), do: default
+end
+```
+
+---
+
+## 3 — Start the XRPC Server
+
+```elixir
+defmodule Demo.XrpcPipeline do
+  use Plug.Builder
+
+  plug Plug.Parsers,
+    parsers: [:json],
+    pass: ["*/*"],
+    json_decoder: Jason
+
+  plug AshAtproto.Plug,
+    domain: Demo.Blog,
+    handlers: %{
+      "io.example.blog.getTimeline" => Demo.Handlers.GetTimeline
+    }
+end
+```
+
+```elixir
+port = 4001
+
+# Stop any previously started demo server before re-running this cell
+case :persistent_term.get(:atproto_demo_server, nil) do
+  pid when is_pid(pid) ->
+    if Process.alive?(pid), do: Process.exit(pid, :kill)
+    Process.sleep(200)
+
+  _ ->
+    :ok
+end
+
+{:ok, server_pid} = Bandit.start_link(plug: Demo.XrpcPipeline, port: port)
+:persistent_term.put(:atproto_demo_server, server_pid)
+
+base = "http://localhost:#{port}"
+IO.puts("XRPC server running at #{base}")
+```
+
+---
+
+## 4 — Lexicon Endpoints
+
+The `/lexicons` path is the schema registry — it lists all resource NSIDs and lets
+clients fetch full AT Protocol lexicon documents.
+
+```elixir
+# List all lexicons served by this domain
+resp = Req.get!(base <> "/lexicons")
+IO.puts("Status: #{resp.status}")
+resp.body
+```
+
+```elixir
+# Get the full lexicon document for io.example.blog.post
+resp = Req.get!(base <> "/lexicons/io.example.blog.post")
+IO.puts("Status: #{resp.status}")
+resp.body
+```
+
+```elixir
+# The lexicon JSON printed as formatted text
+Req.get!(base <> "/lexicons/io.example.blog.comment").body
+|> Jason.encode!(pretty: true)
+|> IO.puts()
+```
+
+```elixir
+# Requesting an unknown NSID returns a 404 with AT Protocol error format
+resp = Req.get!(base <> "/lexicons/io.does.not.exist")
+IO.puts("Status: #{resp.status}")
+resp.body
+```
+
+---
+
+## 5 — com.atproto.repo.createRecord
+
+```elixir
+# Create a blog post
+now = DateTime.utc_now() |> DateTime.to_iso8601()
+
+resp =
+  Req.post!(base <> "/xrpc/com.atproto.repo.createRecord",
+    json: %{
+      "repo" => "did:plc:alice123",
+      "collection" => "io.example.blog.post",
+      "record" => %{
+        "$type" => "io.example.blog.post",
+        "title" => "Hello from ash_atproto",
+        "body" => "This post was created over the XRPC API, backed by an Ash resource.",
+        "createdAt" => now,
+        "tags" => ["elixir", "atproto", "ash"]
+      }
+    }
+  )
+
+IO.puts("Status: #{resp.status}")
+resp.body
+```
+
+```elixir
+# Save the rkey so we can use it in subsequent cells
+post_rkey = resp.body["uri"] |> String.split("/") |> List.last()
+IO.puts("Created post rkey: #{post_rkey}")
+```
+
+```elixir
+# Create a second post
+resp2 =
+  Req.post!(base <> "/xrpc/com.atproto.repo.createRecord",
+    json: %{
+      "repo" => "did:plc:alice123",
+      "collection" => "io.example.blog.post",
+      "record" => %{
+        "$type" => "io.example.blog.post",
+        "title" => "A second post",
+        "body" => "Now we have two posts to list.",
+        "createdAt" => now,
+        "tags" => ["ash"]
+      }
+    }
+  )
+
+post_rkey2 = resp2.body["uri"] |> String.split("/") |> List.last()
+IO.puts("Created second post rkey: #{post_rkey2}")
+```
+
+---
+
+## 6 — com.atproto.repo.getRecord
+
+```elixir
+# Fetch the first post by its rkey
+resp =
+  Req.get!(base <> "/xrpc/com.atproto.repo.getRecord",
+    params: %{
+      repo: "did:plc:alice123",
+      collection: "io.example.blog.post",
+      rkey: post_rkey
+    }
+  )
+
+IO.puts("Status: #{resp.status}")
+resp.body
+```
+
+```elixir
+# The `value` field is the AT Protocol record with $type
+value = resp.body["value"]
+IO.puts("$type:     #{value["$type"]}")
+IO.puts("title:     #{value["title"]}")
+IO.puts("createdAt: #{value["createdAt"]}")
+IO.puts("tags:      #{inspect(value["tags"])}")
+IO.puts("rkey:      #{value["rkey"]}")
+```
+
+```elixir
+# Fetching a non-existent rkey returns 404
+resp =
+  Req.get!(base <> "/xrpc/com.atproto.repo.getRecord",
+    params: %{
+      repo: "did:plc:alice123",
+      collection: "io.example.blog.post",
+      rkey: "doesnotexist"
+    }
+  )
+
+IO.puts("Status: #{resp.status}")
+resp.body
+```
+
+---
+
+## 7 — com.atproto.repo.listRecords
+
+```elixir
+# List all posts (we created two above)
+resp =
+  Req.get!(base <> "/xrpc/com.atproto.repo.listRecords",
+    params: %{
+      repo: "did:plc:alice123",
+      collection: "io.example.blog.post",
+      limit: 10
+    }
+  )
+
+IO.puts("Status: #{resp.status}")
+IO.puts("#{length(resp.body["records"])} records returned\n")
+
+for record <- resp.body["records"] do
+  IO.puts("  uri:   #{record["uri"]}")
+  IO.puts("  title: #{record["value"]["title"]}")
+  IO.puts("")
+end
+```
+
+```elixir
+# Pagination: use `cursor` to get the next page
+# The cursor is the rkey of the last record in the previous page
+resp_page1 =
+  Req.get!(base <> "/xrpc/com.atproto.repo.listRecords",
+    params: %{collection: "io.example.blog.post", limit: 1}
+  )
+
+IO.puts("Page 1: #{length(resp_page1.body["records"])} record(s)")
+cursor = resp_page1.body["cursor"]
+IO.puts("Cursor for next page: #{inspect(cursor)}")
+```
+
+---
+
+## 8 — com.atproto.repo.putRecord (upsert)
+
+```elixir
+# Update an existing post in-place
+resp =
+  Req.post!(base <> "/xrpc/com.atproto.repo.putRecord",
+    json: %{
+      "repo" => "did:plc:alice123",
+      "collection" => "io.example.blog.post",
+      "rkey" => post_rkey,
+      "record" => %{
+        "$type" => "io.example.blog.post",
+        "title" => "Hello from ash_atproto (edited)",
+        "body" => "Updated body content.",
+        "createdAt" => now,
+        "tags" => ["elixir", "atproto", "ash", "updated"]
+      }
+    }
+  )
+
+IO.puts("Status: #{resp.status}")
+resp.body
+```
+
+```elixir
+# Verify the update took effect
+resp = Req.get!(base <> "/xrpc/com.atproto.repo.getRecord",
+  params: %{collection: "io.example.blog.post", rkey: post_rkey}
+)
+IO.puts("title after put: #{resp.body["value"]["title"]}")
+IO.puts("tags after put:  #{inspect(resp.body["value"]["tags"])}")
+```
+
+```elixir
+# putRecord on a non-existent rkey creates the record (upsert semantics)
+new_rkey = AshAtproto.Types.Tid.generate()
+
+resp =
+  Req.post!(base <> "/xrpc/com.atproto.repo.putRecord",
+    json: %{
+      "repo" => "did:plc:alice123",
+      "collection" => "io.example.blog.post",
+      "rkey" => new_rkey,
+      "record" => %{
+        "$type" => "io.example.blog.post",
+        "title" => "Upserted post (new rkey)",
+        "body" => "This was created via putRecord with a custom rkey.",
+        "createdAt" => now
+      }
+    }
+  )
+
+IO.puts("Status: #{resp.status}")
+IO.puts("URI: #{resp.body["uri"]}")
+```
+
+---
+
+## 9 — com.atproto.repo.deleteRecord
+
+```elixir
+# Delete the second post
+resp =
+  Req.post!(base <> "/xrpc/com.atproto.repo.deleteRecord",
+    json: %{
+      "repo" => "did:plc:alice123",
+      "collection" => "io.example.blog.post",
+      "rkey" => post_rkey2
+    }
+  )
+
+IO.puts("Status: #{resp.status}")
+resp.body
+```
+
+```elixir
+# Verify it's gone
+resp =
+  Req.get!(base <> "/xrpc/com.atproto.repo.getRecord",
+    params: %{collection: "io.example.blog.post", rkey: post_rkey2}
+  )
+
+IO.puts("Status: #{resp.status}  (expected 404)")
+resp.body
+```
+
+---
+
+## 10 — Custom XRPC Handler
+
+Custom queries and procedures defined in the domain DSL can be routed to
+handler modules via the `handlers:` option on `AshAtproto.Plug`.
+
+```elixir
+# Our custom timeline handler returns real posts from the ETS store
+resp = Req.get!(base <> "/xrpc/io.example.blog.getTimeline", params: %{limit: 5})
+IO.puts("Status: #{resp.status}")
+IO.puts("#{length(resp.body["feed"])} posts in feed\n")
+
+for entry <- resp.body["feed"] do
+  IO.puts("  #{entry["post"]["title"]}")
+end
+```
+
+```elixir
+# XRPC queries declared in the domain but without a handler module
+# return 501 MethodNotImplemented with a helpful message
+resp = Req.get!(base <> "/xrpc/io.example.blog.searchPosts")
+IO.puts("Status: #{resp.status}")
+resp.body
+```
+
+```elixir
+# Unknown XRPC methods return 404 MethodNotFound
+resp = Req.get!(base <> "/xrpc/io.unknown.method")
+IO.puts("Status: #{resp.status}")
+resp.body
+```
+
+---
+
+## 11 — AT Protocol JSON Wire Format
+
+Every XRPC response follows the AT Protocol format:
+- Records always include `"$type"` (the NSID)
+- Property names are camelCase as specified in the lexicon
+- Nil values are omitted
+- `"uri"` is always an AT URI (`at://authority/collection/rkey`)
+
+```elixir
+# Inspect the full wire format of a getRecord response
+resp = Req.get!(base <> "/xrpc/com.atproto.repo.getRecord",
+  params: %{collection: "io.example.blog.post", rkey: post_rkey}
+)
+
+resp.body |> Jason.encode!(pretty: true) |> IO.puts()
+```
+
+```elixir
+# Compare with the lexicon definition to see how they match
+lexicon_props =
+  Req.get!(base <> "/lexicons/io.example.blog.post").body
+  |> get_in(["defs", "main", "record", "properties"])
+
+IO.puts("Lexicon properties:")
+for {key, schema} <- lexicon_props do
+  IO.puts("  #{String.pad_trailing(key, 12)} :: #{schema["type"]}")
+end
+
+IO.puts("\nActual record keys in response:")
+for key <- Map.keys(resp.body["value"]) do
+  IO.puts("  #{key}")
+end
+```
+
+---
+
+## 12 — Mounting in Phoenix
+
+```elixir
+# This cell is documentation — it shows how to integrate with Phoenix.
+# No actual Phoenix router is running here.
+
+phoenix_example = """
+# lib/my_app_web/router.ex
+defmodule MyAppWeb.Router do
+  use MyAppWeb, :router
+
+  pipeline :api do
+    plug :accepts, ["json"]
+  end
+
+  scope "/", MyAppWeb do
+    pipe_through :api
+
+    # Serve the AT Protocol XRPC + lexicon endpoints at the root
+    forward "/", AshAtproto.Plug, domain: MyApp.Social
+  end
+end
+
+# Or mount under a sub-path if you have other routes:
+scope "/atproto", MyAppWeb do
+  pipe_through :api
+  forward "/", AshAtproto.Plug, domain: MyApp.Social
+end
+
+# With custom handlers:
+forward "/", AshAtproto.Plug,
+  domain: MyApp.Social,
+  handlers: %{
+    "app.bsky.feed.getTimeline" => MyApp.Xrpc.GetTimeline,
+    "app.bsky.actor.getProfile" => MyApp.Xrpc.GetProfile
+  }
+"""
+
+IO.puts(phoenix_example)
+```
+
+---
+
+## Summary
+
+```elixir
+IO.puts("""
+What we built and demonstrated:
+
+  ✓  AshAtproto.Plug
+       Mounts an AT Protocol XRPC server on any Plug-compatible HTTP adapter.
+       Works standalone (Bandit) or embedded in Phoenix.
+
+  ✓  Lexicon server (GET /lexicons, GET /lexicons/:nsid)
+       Serves spec-compliant lexicon JSON derived from Ash resource DSL.
+
+  ✓  com.atproto.repo.* operations
+       createRecord → Ash :create_record action  (auto-added, accept: all writable attrs)
+       getRecord    → Ash :get_record action      (filter by rkey)
+       listRecords  → Ash :list_records action    (limit + cursor pagination)
+       putRecord    → Ash :put_record action      (upsert: update or create)
+       deleteRecord → Ash :delete_record action   (find + destroy)
+
+  ✓  Custom XRPC handlers
+       handlers: %{"io.example.blog.getTimeline" => Demo.Handlers.GetTimeline}
+       Implements AshAtproto.Plug.Handler behaviour (handle/3 → {:ok, map})
+
+  ✓  AT Protocol JSON wire format
+       $type  ← :atproto_type (always the NSID)
+       rkey   ← :rkey (TID)
+       cid    ← :cid (omitted when nil)
+       camelCase property names via json_name or auto-conversion
+
+  ✓  Data layer
+       Ash.DataLayer.Ets  — records persist across requests (in-process, no DB needed)
+       Swap in AshPostgres or AshSQLite for production
+""")
+```

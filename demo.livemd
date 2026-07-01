@@ -1,0 +1,591 @@
+# AshAtproto — AT Protocol Ash Extension
+
+```elixir
+Mix.install([
+  {:ash_atproto, path: __DIR__},
+  {:jason, "~> 1.4"}
+])
+```
+
+## Overview
+
+This notebook walks through the capabilities of **ash_atproto**, an Ash 3.x extension
+that maps the [AT Protocol](https://atproto.com) specification onto Ash domains and resources.
+
+Concepts covered:
+
+| Topic | What you'll see |
+|-------|-----------------|
+| Resource DSL | Declaring record types with NSIDs and lexicon properties |
+| Domain DSL | Service DIDs and XRPC endpoint declarations |
+| Introspection | Reading configuration back via Info modules |
+| Lexicon generation | Exporting spec-compliant lexicon JSON |
+| Custom types | NSID, DID, AT URI, TID, CID, BlobRef validation |
+| TID generation | Timestamp IDs with lexicographic ordering |
+
+---
+
+## 1 — Defining an AT Protocol Resource
+
+An AT Protocol **record type** is defined by adding `AshAtproto.Resource` to an Ash resource.
+The `atproto` section declares:
+
+* `nsid` — the NameSpaced IDentifier (e.g. `"app.bsky.feed.post"`)
+* `key_type` — how the record key (`rkey`) is formed (`:tid` auto-generates timestamp IDs)
+* `property` entities — lexicon field definitions that become Ash attributes
+
+```elixir
+defmodule Demo.Post do
+  use Ash.Resource,
+    domain: Demo.Social,
+    data_layer: Ash.DataLayer.Simple,
+    extensions: [AshAtproto.Resource]
+
+  atproto do
+    nsid "io.example.blog.post"
+    key_type :tid
+    description "A blog post in the Example social network"
+
+    # String with length constraints
+    property :title do
+      type :string
+      required true
+      max_length 300
+      description "The post title"
+    end
+
+    # Markdown body, format-free string
+    property :body do
+      type :string
+      required true
+      max_length 10_000
+    end
+
+    # camelCase override for JSON serialisation
+    property :created_at do
+      type :string
+      format :datetime
+      required true
+      json_name "createdAt"
+    end
+
+    # Optional language tag list
+    property :langs do
+      type :array
+      items :string
+      max_items 3
+    end
+
+    # Optional embed — union type referencing external lexicons
+    property :embed do
+      type :union
+      refs ["io.example.blog.image#main", "io.example.blog.link#main"]
+      closed false
+    end
+
+    # Optional blob attachment
+    property :thumbnail do
+      type :blob
+      accept ["image/jpeg", "image/png", "image/webp"]
+      max_size 1_000_000
+    end
+  end
+end
+```
+
+```elixir
+defmodule Demo.Comment do
+  use Ash.Resource,
+    domain: Demo.Social,
+    data_layer: Ash.DataLayer.Simple,
+    extensions: [AshAtproto.Resource]
+
+  atproto do
+    nsid "io.example.blog.comment"
+    key_type :tid
+    description "A comment on a blog post"
+
+    property :text do
+      type :string
+      required true
+      max_length 2000
+    end
+
+    # Reference to the parent post
+    property :parent do
+      type :ref
+      ref "com.atproto.repo.strongRef"
+      required true
+    end
+
+    property :created_at do
+      type :string
+      format :datetime
+      required true
+      json_name "createdAt"
+    end
+  end
+end
+```
+
+---
+
+## 2 — Defining a Domain
+
+The `AshAtproto.Domain` extension adds the `atproto` section to an `Ash.Domain`,
+letting you configure the service DID and declare XRPC endpoints.
+
+```elixir
+defmodule Demo.Social do
+  use Ash.Domain,
+    extensions: [AshAtproto.Domain],
+    validate_config_inclusion?: false
+
+  resources do
+    resource Demo.Post
+    resource Demo.Comment
+  end
+
+  atproto do
+    service_did "did:web:blog.example.io"
+    handle "blog.example.io"
+    plc_directory "https://plc.directory"
+
+    xrpc do
+      query "io.example.blog.getTimeline" do
+        description "Returns posts for the authenticated user's timeline"
+      end
+
+      query "io.example.blog.searchPosts" do
+        description "Full-text search over posts in a repository"
+      end
+
+      procedure "io.example.blog.createPost" do
+        description "Creates a new post and returns its AT URI"
+      end
+
+      procedure "io.example.blog.deletePost" do
+        description "Deletes a post by rkey"
+      end
+    end
+  end
+end
+```
+
+---
+
+## 3 — Introspecting Resource Configuration
+
+`AshAtproto.Resource.Info` provides functions for reading the DSL configuration at runtime:
+
+```elixir
+alias AshAtproto.Resource.Info
+
+IO.puts("NSID:        #{Info.nsid(Demo.Post)}")
+IO.puts("Key type:    #{Info.key_type(Demo.Post)}")
+IO.puts("Collection:  #{Info.collection(Demo.Post)}")
+IO.puts("Description: #{Info.description(Demo.Post)}")
+IO.puts("atproto?     #{Info.atproto_resource?(Demo.Post)}")
+IO.puts("")
+
+IO.puts("Properties declared on Demo.Post:")
+for prop <- Info.properties(Demo.Post) do
+  required = if prop.required, do: " (required)", else: ""
+  extras =
+    [
+      if(prop.max_length, do: "max_length: #{prop.max_length}"),
+      if(prop.format, do: "format: #{prop.format}"),
+      if(prop.json_name, do: "json_name: #{inspect(prop.json_name)}"),
+      if(prop.refs, do: "refs: #{inspect(prop.refs)}")
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(", ")
+
+  extras_str = if extras != "", do: "  [#{extras}]", else: ""
+  IO.puts("  :#{prop.name} :: #{prop.type}#{required}#{extras_str}")
+end
+```
+
+```elixir
+alias AshAtproto.Domain.Info, as: DomainInfo
+
+IO.puts("Service DID: #{DomainInfo.service_did(Demo.Social)}")
+IO.puts("Handle:      #{DomainInfo.handle(Demo.Social)}")
+IO.puts("")
+IO.puts("XRPC queries:")
+for q <- DomainInfo.xrpc_queries(Demo.Social) do
+  IO.puts("  GET  #{q.id}")
+  if q.description, do: IO.puts("       #{q.description}")
+end
+IO.puts("")
+IO.puts("XRPC procedures:")
+for p <- DomainInfo.xrpc_procedures(Demo.Social) do
+  IO.puts("  POST #{p.id}")
+  if p.description, do: IO.puts("       #{p.description}")
+end
+```
+
+---
+
+## 4 — Auto-Added Attributes
+
+The extension automatically adds three attributes to every resource:
+
+```elixir
+attrs = Ash.Resource.Info.attributes(Demo.Post)
+
+IO.puts("All attributes on Demo.Post:\n")
+for attr <- attrs do
+  pk = if attr.primary_key?, do: " 🗝 primary_key", else: ""
+  nullable = if attr.allow_nil?, do: " (nullable)", else: ""
+  writable = if attr.writable?, do: "", else: " (read-only)"
+  default = if attr.default, do: "  default=#{inspect(attr.default)}", else: ""
+  IO.puts("  :#{attr.name}  :: #{inspect(attr.type)}#{pk}#{nullable}#{writable}#{default}")
+end
+```
+
+The three extension-provided attributes are:
+
+| Attribute | Type | Notes |
+|-----------|------|-------|
+| `:rkey` | `AshAtproto.Types.Tid` | Primary key, auto-generated TID on create |
+| `:atproto_type` | `AshAtproto.Types.Nsid` | Always the NSID, read-only |
+| `:cid` | `AshAtproto.Types.Cid` | DAG-CBOR content identifier, nullable |
+
+---
+
+## 5 — Auto-Added Actions
+
+Five CRUD actions mirroring the `com.atproto.repo.*` XRPC methods are added automatically:
+
+```elixir
+actions = Ash.Resource.Info.actions(Demo.Post)
+
+IO.puts("Actions on Demo.Post:\n")
+for action <- actions do
+  primary = if action.primary?, do: " ★", else: ""
+  IO.puts("  :#{action.name}  (#{action.type})#{primary}")
+  if action.description, do: IO.puts("    #{action.description}")
+end
+```
+
+| Action | Type | Mirrors |
+|--------|------|---------|
+| `:create_record` | `:create` | `com.atproto.repo.createRecord` |
+| `:get_record` | `:read` | `com.atproto.repo.getRecord` |
+| `:list_records` | `:read` | `com.atproto.repo.listRecords` |
+| `:put_record` | `:update` | `com.atproto.repo.putRecord` |
+| `:delete_record` | `:destroy` | `com.atproto.repo.deleteRecord` |
+
+---
+
+## 6 — Lexicon Generation
+
+`AshAtproto.Lexicon.generate/1` produces a spec-compliant
+[AT Protocol Lexicon](https://atproto.com/specs/lexicon) schema from a resource.
+
+```elixir
+lexicon = AshAtproto.Lexicon.generate(Demo.Post)
+
+IO.puts("Top-level keys: #{inspect(Map.keys(lexicon))}")
+IO.puts("Lexicon version: #{lexicon["lexicon"]}")
+IO.puts("NSID: #{lexicon["id"]}")
+IO.puts("")
+main = lexicon["defs"]["main"]
+IO.puts("main.type: #{main["type"]}")
+IO.puts("main.key:  #{main["key"]}")
+IO.puts("main.description: #{main["description"]}")
+IO.puts("")
+IO.puts("Object properties:")
+for {key, schema} <- main["record"]["properties"] do
+  extras = Map.drop(schema, ["type"]) |> Enum.map_join(", ", fn {k, v} -> "#{k}: #{inspect(v)}" end)
+  IO.puts("  #{key}: #{schema["type"]}  #{extras}")
+end
+IO.puts("")
+IO.puts("Required: #{inspect(main["record"]["required"])}")
+```
+
+```elixir
+IO.puts("Formatted lexicon JSON for io.example.blog.post:\n")
+IO.puts(AshAtproto.Lexicon.generate_json(Demo.Post))
+```
+
+```elixir
+IO.puts("Formatted lexicon JSON for io.example.blog.comment:\n")
+IO.puts(AshAtproto.Lexicon.generate_json(Demo.Comment))
+```
+
+```elixir
+all = AshAtproto.Lexicon.generate_all(Demo.Social)
+IO.puts("All lexicons in Demo.Social (#{length(all)} total):")
+for lex <- all do
+  IO.puts("  #{lex["id"]}")
+end
+```
+
+---
+
+## 7 — Working with Types
+
+### NSID
+
+```elixir
+alias AshAtproto.Types.Nsid
+
+valid_nsids = [
+  "app.bsky.feed.post",
+  "com.atproto.repo.createRecord",
+  "io.example.blog.post",
+  "org.company.products.catalog.item"
+]
+
+invalid_nsids = [
+  "app.post",          # only 2 segments
+  "App.Bsky.Post",     # segments can't start with uppercase (last segment ok)
+  "",                  # empty
+  String.duplicate("a", 400)  # too long
+]
+
+IO.puts("Valid NSIDs:")
+for nsid <- valid_nsids do
+  {ok, _} = Nsid.cast_input(nsid, [])
+  IO.puts("  #{ok}  #{nsid}")
+end
+
+IO.puts("\nInvalid NSIDs (cast_input returns :error):")
+for nsid <- invalid_nsids do
+  {status, _} = Nsid.cast_input(nsid, [])
+  IO.puts("  #{status}  #{inspect(String.slice(nsid, 0, 40))}")
+end
+```
+
+### DID
+
+```elixir
+alias AshAtproto.Types.Did
+
+examples = [
+  {"did:plc:ewvi7nxzyoun6zhhandbv25d", []},
+  {"did:web:bsky.social", []},
+  {"did:web:example.com", [allowed_methods: ["web"]]},
+  {"did:plc:abc123", [allowed_methods: ["web"]]},   # rejected: method not allowed
+  {"not-a-did", []}
+]
+
+IO.puts("DID validation:")
+for {did, constraints} <- examples do
+  {status, result} = Did.cast_input(did, constraints)
+  tag = if constraints != [], do: " [constraints: #{inspect(constraints)}]", else: ""
+  msg = case {status, result} do
+    {:ok, v} -> "  ok   #{v}"
+    {:error, kw} -> "  err  #{kw[:message]}"
+  end
+  IO.puts("#{msg}#{tag}")
+end
+
+IO.puts("")
+IO.puts("DID method extraction:")
+for did <- ["did:plc:abc", "did:web:example.com", "did:key:xyz"] do
+  IO.puts("  #{did}  →  method=#{Did.method(did)}")
+end
+```
+
+### AT URI
+
+```elixir
+alias AshAtproto.Types.AtUri
+
+uris = [
+  "at://did:plc:ewvi7nxzyoun6zhhandbv25d/io.example.blog.post/3kv5cqjkfkk26",
+  "at://blog.example.io/io.example.blog.post/3kv5cqjkfkk26",
+  "at://did:plc:ewvi7nxzyoun6zhhandbv25d/io.example.blog.post",
+  "at://did:plc:ewvi7nxzyoun6zhhandbv25d",
+  "https://not-an-at-uri.example.com"
+]
+
+IO.puts("AT URI validation and parsing:")
+for uri <- uris do
+  case AtUri.cast_input(uri, []) do
+    {:ok, _} ->
+      {:ok, parsed} = AtUri.parse(uri)
+      IO.puts("  ok  #{uri}")
+      IO.puts("      authority=#{parsed.authority}  collection=#{inspect(parsed.collection)}  rkey=#{inspect(parsed.rkey)}")
+    {:error, kw} ->
+      IO.puts("  err #{uri}")
+      IO.puts("      #{kw[:message]}")
+  end
+end
+
+IO.puts("")
+IO.puts("Building AT URIs:")
+IO.puts("  " <> AtUri.build("did:plc:abc", "io.example.blog.post", "tid123"))
+IO.puts("  " <> AtUri.build("did:plc:abc", "io.example.blog.post"))
+IO.puts("  " <> AtUri.build("did:plc:abc"))
+```
+
+### CID
+
+```elixir
+alias AshAtproto.Types.Cid
+
+cids = [
+  "bafyreig2eqe3rdwgr5eiuqw4v25xyv27g2rdx5sljkl55tmjzqvjhtbki",  # CIDv1
+  "QmWATWQ7fVPP2EFGu71UkfnqhYXDYH566qy47CnJDgvs8u",              # CIDv0
+  "bafy",                                                           # too short
+  "not-a-cid"
+]
+
+IO.puts("CID validation:")
+for cid <- cids do
+  {status, _} = Cid.cast_input(cid, [])
+  version = Cid.version(cid)
+  IO.puts("  #{status}  #{String.slice(cid, 0, 50)}  [version=#{inspect(version)}]")
+end
+```
+
+### BlobRef
+
+```elixir
+alias AshAtproto.Types.BlobRef
+
+IO.puts("BlobRef — casting Elixir maps:")
+blob = %{cid: "bafyreig2eqe3rdwgr5eiuqw4v25xyv27g2rdx5sljkl55tmjzqvjhtbki", mime_type: "image/jpeg", size: 204_800}
+{:ok, accepted} = BlobRef.cast_input(blob, accept: ["image/jpeg", "image/png"], max_size: 1_000_000)
+IO.inspect(accepted, label: "  accepted")
+
+IO.puts("")
+IO.puts("BlobRef — casting JSON-style blobs (from XRPC responses):")
+json_blob = %{
+  "$type" => "blob",
+  "ref" => %{"$link" => "bafyreig2eqe3rdwgr5eiuqw4v25xyv27g2rdx5sljkl55tmjzqvjhtbki"},
+  "mimeType" => "image/webp",
+  "size" => 51_200
+}
+{:ok, from_json} = BlobRef.cast_input(json_blob, [])
+IO.inspect(from_json, label: "  cast from JSON")
+
+IO.puts("")
+IO.puts("BlobRef — dump_to_native (Elixir → JSON wire format):")
+{:ok, native} = BlobRef.dump_to_native(from_json, [])
+IO.inspect(native, label: "  native")
+
+IO.puts("")
+IO.puts("BlobRef — constraint violations:")
+{:error, kw} = BlobRef.cast_input(blob, accept: ["image/png"])
+IO.puts("  wrong MIME: #{kw[:message]}")
+
+{:error, kw} = BlobRef.cast_input(blob, max_size: 1024)
+IO.puts("  too large:  #{kw[:message]}")
+```
+
+---
+
+## 8 — TID Generation
+
+TIDs (Timestamp IDs) are 13-character, base32-sortable strings encoding a microsecond
+timestamp + 10-bit random clock ID. Their lexicographic order matches chronological order.
+
+```elixir
+alias AshAtproto.Types.Tid
+
+IO.puts("Generating TIDs:")
+tids = for _ <- 1..5, do: Tid.generate()
+for tid <- tids, do: IO.puts("  #{tid}")
+
+IO.puts("")
+IO.puts("Lexicographic = chronological order:")
+sorted = Enum.sort(tids)
+IO.puts("  sorted: #{Enum.join(sorted, " < ")}")
+IO.puts("  matches generated order? #{tids == sorted}")
+
+IO.puts("")
+IO.puts("Decoding a TID:")
+tid = hd(tids)
+{:ok, {ts_us, clock_id}} = Tid.decode(tid)
+IO.puts("  TID:          #{tid}")
+IO.puts("  timestamp_us: #{ts_us}  (~#{Float.round(ts_us / 1_000_000, 3)}s since Unix epoch)")
+IO.puts("  clock_id:     #{clock_id}  (0–1023)")
+
+ts_dt = DateTime.from_unix!(div(ts_us, 1_000), :millisecond)
+IO.puts("  datetime:     #{DateTime.to_string(ts_dt)}")
+
+IO.puts("")
+IO.puts("Validation:")
+IO.puts("  valid TID?  #{Tid.valid?(tid)}")
+IO.puts("  too short?  #{Tid.valid?("short")}")
+IO.puts("  wrong chars? #{Tid.valid?("AAAAAAAAAAAAA")}")
+```
+
+---
+
+## 9 — Full Roundtrip Example
+
+A sketch of how a create-record flow would work once wired up to a data layer:
+
+```elixir
+IO.puts("Simulating a create_record flow for Demo.Post\n")
+
+# 1. A TID is auto-generated by AshAtproto.Changes.GenerateTid
+rkey = AshAtproto.Types.Tid.generate()
+IO.puts("1. Generated rkey (TID): #{rkey}")
+
+# 2. atproto_type is always the NSID (set by the attribute default)
+atproto_type = AshAtproto.Resource.Info.nsid(Demo.Post)
+IO.puts("2. atproto_type:         #{atproto_type}")
+
+# 3. The caller provides the AT URI
+repo_did = "did:plc:ewvi7nxzyoun6zhhandbv25d"
+collection = AshAtproto.Resource.Info.collection(Demo.Post)
+at_uri = AshAtproto.Types.AtUri.build(repo_did, collection, rkey)
+IO.puts("3. AT URI:               #{at_uri}")
+
+# 4. Lexicon validates fields before the record is stored
+post_data = %{
+  "$type" => atproto_type,
+  "title" => "Hello AT Protocol",
+  "body" => "This post was created with ash_atproto.",
+  "createdAt" => DateTime.utc_now() |> DateTime.to_iso8601()
+}
+IO.puts("4. Record payload:")
+IO.puts(Jason.encode!(post_data, pretty: true))
+
+# 5. The generated lexicon matches the payload structure
+lexicon = AshAtproto.Lexicon.generate(Demo.Post)
+required = get_in(lexicon, ["defs", "main", "record", "required"])
+IO.puts("\n5. Required fields per lexicon: #{inspect(required)}")
+IO.puts("   All required present? #{Enum.all?(required, &Map.has_key?(post_data, &1))}")
+```
+
+---
+
+## Summary
+
+```elixir
+IO.puts("""
+ash_atproto capabilities demonstrated:
+
+  ✓  AshAtproto.Resource DSL
+       atproto { nsid, key_type, description, property }
+       Property types: string, integer, boolean, bytes, cid_link,
+                       blob, array, object, ref, union, unknown
+
+  ✓  AshAtproto.Domain DSL
+       atproto { service_did, handle, xrpc { query, procedure } }
+
+  ✓  Auto-added attributes: :rkey, :atproto_type, :cid
+  ✓  Auto-added actions:    :create_record, :get_record, :list_records,
+                            :put_record, :delete_record
+
+  ✓  AshAtproto.Resource.Info  — introspect any resource
+  ✓  AshAtproto.Domain.Info    — introspect any domain
+  ✓  AshAtproto.Lexicon        — generate/1, generate_json/1, generate_all/1
+
+  ✓  Custom Ash types:
+       AshAtproto.Types.Nsid     — validates NSID format
+       AshAtproto.Types.Did      — validates DID syntax (+ method allowlist)
+       AshAtproto.Types.AtUri    — validates + parses AT URIs
+       AshAtproto.Types.Tid      — generates + decodes timestamp IDs
+       AshAtproto.Types.Cid      — validates CIDv0 and CIDv1
+       AshAtproto.Types.BlobRef  — marshals blob refs (Elixir ↔ JSON wire)
+""")
+```
